@@ -25,7 +25,7 @@ func defaultDraftConfigJSON() string {
 	return string(encoded)
 }
 
-func renderCreationHTML(typeID, title, subtitle string) []byte {
+func renderCreationHTML(title, subtitle string) []byte {
 	return sdk.RenderCreateHTML(sdk.CreatePageSpec{
 		Title: title,
 		BodyHTML: fmt.Sprintf(`<form id="form">
@@ -63,13 +63,13 @@ const valid=current&&versions.includes(version)&&validWorld&&el('form').checkVal
 B.draft(valid,{name:el('name').value.trim(),version,configuration});
 }
 function transient(error){const message=String(error?.message||error).toLowerCase(),http=message.match(/(?:provider\s+)?http\s+(\d{3})/);if(http){const status=Number(http[1]);return status===408||status===425||status===429||status>=500;}if(/no compatible|unsupported|invalid/.test(message))return false;return /timed out|timeout|temporar|unavailable|offline|network|fetch|connection|provider|extension operation failed|operation unavailable or not authorized/.test(message);}
-async function refresh(){const ticket=++generation,previous=el('version').value;current=false;versions=[];el('version').disabled=true;B.choices(el('version'),[],previous);draft();setStatus('Loading Terraria versions…');for(let attempt=0;attempt<3;attempt++){try{const data=await B.rpc('create.options',{typeId:` + fmt.Sprintf("%q", typeID) + `}),available=Array.isArray(data?.versions)?data.versions:[];if(ticket!==generation)return;versions=available;B.choices(el('version'),available,previous);current=available.includes(el('version').value);el('version').disabled=!available.length;setStatus(current?'':'No compatible Terraria versions are currently offered.');draft();return;}catch(error){if(ticket!==generation)return;if(attempt<2&&transient(error)){setStatus(` + "`Terraria version provider unavailable; retrying automatically (${attempt+1}/2)…`" + `);await new Promise(resolve=>setTimeout(resolve,attempt===0?500:1500));if(ticket!==generation)return;continue;}current=false;versions=[];B.choices(el('version'),[],previous);el('version').disabled=true;setStatus(error.message||'Unable to load Terraria versions. Reload the page to try again.');draft();return;}}}
+async function refresh(){const ticket=++generation,previous=el('version').value;current=false;versions=[];el('version').disabled=true;B.choices(el('version'),[],previous);draft();setStatus('Loading Terraria versions…');for(let attempt=0;attempt<3;attempt++){try{const data=await B.rpc('create.options',{}),available=Array.isArray(data?.versions)?data.versions:[];if(ticket!==generation)return;versions=available;B.choices(el('version'),available,previous);current=available.includes(el('version').value);el('version').disabled=!available.length;setStatus(current?'':'No compatible Terraria versions are currently offered.');draft();return;}catch(error){if(ticket!==generation)return;if(attempt<2&&transient(error)){setStatus(` + "`Terraria version provider unavailable; retrying automatically (${attempt+1}/2)…`" + `);await new Promise(resolve=>setTimeout(resolve,attempt===0?500:1500));if(ticket!==generation)return;continue;}current=false;versions=[];B.choices(el('version'),[],previous);el('version').disabled=true;setStatus(error.message||'Unable to load Terraria versions. Reload the page to try again.');draft();return;}}}
 B.connect({form:el('form'),onReady:refresh});
 el('form').addEventListener('submit',event=>event.preventDefault());el('form').addEventListener('input',draft);el('version').addEventListener('change',draft);el('autocreate').addEventListener('change',draft);el('difficulty').addEventListener('change',draft);`,
 	})
 }
 
 var (
-	CreationHTMLPC     = renderCreationHTML(TypePC, "Terraria PC setup", "Official Re-Logic dedicated server for PC (Windows / macOS / Linux clients).")
-	CreationHTMLMobile = renderCreationHTML(TypeMobile, "Terraria Mobile setup", "Official Re-Logic dedicated server for Terraria Mobile (iOS / Android clients).")
+	CreationHTMLPC     = renderCreationHTML("Terraria PC setup", "Official Re-Logic dedicated server for PC (Windows / macOS / Linux clients).")
+	CreationHTMLMobile = renderCreationHTML("Terraria Mobile setup", "Official Re-Logic dedicated server for Terraria Mobile (iOS / Android clients).")
 )

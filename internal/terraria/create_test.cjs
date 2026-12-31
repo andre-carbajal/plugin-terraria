@@ -120,7 +120,8 @@ async function event(id, name = 'input') {
 (async () => {
   listeners.message({ source: parent, data: { type: 'naviserver:init' }, ports: [port] });
   assert.equal(sent.find((message) => message.type === 'naviserver:ready').type, 'naviserver:ready');
-  assert.equal(requests()[0].params.typeId, expectedTypeId);
+  assert.equal(requests()[0].method, 'create.options');
+  assert.equal(Object.hasOwn(requests()[0].params ?? {}, 'typeId'), false);
   await respond(requests().at(-1), ['1.4.6.2']);
   assert.equal(latestDraft().valid, true);
   assert.equal(latestDraft().data.version, '1.4.6.2');
