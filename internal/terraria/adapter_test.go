@@ -253,6 +253,55 @@ func TestUpdatePreservesWorldsAndConfig(t *testing.T) {
 	}
 }
 
+func TestInstallHistoricalVersionFromWikiCatalog(t *testing.T) {
+	oldZip := archiveFixture(t, terrariaServerArchiveEntries("1449"))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/get/dedicated-servers-names":
+			_ = json.NewEncoder(w).Encode([]string{"terraria-server-1462.zip", "terraria-server-1462.zip"})
+		case "/wiki":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"parse": map[string]any{
+					"externallinks": []string{
+						"https://terraria.org/api/download/pc-dedicated-server/terraria-server-1462.zip",
+						"https://terraria.org/api/download/pc-dedicated-server/terraria-server-1449.zip",
+					},
+				},
+			})
+		case "/pc/terraria-server-1449.zip":
+			_, _ = w.Write(oldZip)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	a := &Adapter{
+		Client:         server.Client(),
+		CatalogURL:     server.URL + "/api/get/dedicated-servers-names",
+		WikiCatalogURL: server.URL + "/wiki",
+		PCDownloadBase: server.URL + "/pc/",
+		OS:             osLinux,
+		Arch:           archAMD64,
+		AllowTestHTTP:  true,
+	}
+	dir := filepath.Join(t.TempDir(), "srv")
+	res, err := call(t, a, "provision.install", sdk.ServerContext{
+		TypeID:    TypePC,
+		Directory: dir,
+		Version:   "1.4.4.9",
+	})
+	if err != nil {
+		t.Fatalf("historical install failed: %v", err)
+	}
+	if res.(sdk.ProvisionResult).Version != "1.4.4.9" {
+		t.Fatalf("unexpected installed version: %#v", res)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "TerrariaServer.bin.x86_64")); err != nil {
+		t.Fatalf("expected binary: %v", err)
+	}
+}
+
 func TestImportAndRestorePreserveNetworkConfig(t *testing.T) {
 	a := &Adapter{OS: osLinux, Arch: archAMD64}
 	dir := t.TempDir()

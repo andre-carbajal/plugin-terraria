@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -54,6 +55,125 @@ func TestCreationOptionsListPCAndMobileVersionsWithoutArchiveDownload(t *testing
 
 	if catalogCalls.Load() != 2 || archiveCalls.Load() != 0 {
 		t.Fatalf("expected 2 catalog calls and 0 archive calls, got %d/%d", catalogCalls.Load(), archiveCalls.Load())
+	}
+}
+
+func TestCreationOptionsIncludeWikiVersionsAndFilterMobile(t *testing.T) {
+	var wikiCalls, mobileHeadCalls, archiveGetCalls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/get/dedicated-servers-names":
+			_ = json.NewEncoder(w).Encode([]string{"terraria-server-1462.zip", "terraria-server-1462.zip"})
+		case "/wiki":
+			wikiCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"parse": map[string]any{
+					"externallinks": []string{
+						"https://terraria.org/api/download/pc-dedicated-server/terraria-server-1462.zip",
+						"https://terraria.org/api/download/pc-dedicated-server/terraria-server-146.zip",
+						"https://terraria.org/api/download/pc-dedicated-server/terraria-server-1449.zip",
+						"https://terraria.org/api/download/pc-dedicated-server/terraria-server-14481.zip",
+						"https://terraria.org/api/download/pc-dedicated-server/terraria-server-144.zip",
+						"https://terraria.org/extra/terraria-server-112.zip",
+						"https://example.com/not-terraria",
+					},
+				},
+			})
+		case "/mobile/terraria-server-146.zip", "/mobile/terraria-server-1449.zip":
+			if r.Method != http.MethodHead {
+				archiveGetCalls.Add(1)
+				http.Error(w, "unexpected GET", http.StatusInternalServerError)
+				return
+			}
+			mobileHeadCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case "/mobile/terraria-server-14481.zip", "/mobile/terraria-server-144.zip":
+			if r.Method != http.MethodHead {
+				archiveGetCalls.Add(1)
+				http.Error(w, "unexpected GET", http.StatusInternalServerError)
+				return
+			}
+			mobileHeadCalls.Add(1)
+			http.NotFound(w, r)
+		default:
+			archiveGetCalls.Add(1)
+			http.Error(w, "unexpected request: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+		}
+	}))
+	defer provider.Close()
+
+	a := &Adapter{
+		Client:             provider.Client(),
+		CatalogURL:         provider.URL + "/api/get/dedicated-servers-names",
+		WikiCatalogURL:     provider.URL + "/wiki",
+		PCDownloadBase:     provider.URL + "/pc/",
+		MobileDownloadBase: provider.URL + "/mobile/",
+		AllowTestHTTP:      true,
+		OS:                 osLinux,
+		Arch:               archAMD64,
+	}
+
+	pcRes, err := a.Handle(context.Background(), "create.options", json.RawMessage(`{"typeId":"terraria-pc"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPC := []string{"1.4.6.2", "1.4.6", "1.4.4.9", "1.4.4.8.1", "1.4.4"}
+	gotPC := pcRes.(map[string]any)["versions"].([]string)
+	if !slices.Equal(gotPC, wantPC) {
+		t.Fatalf("unexpected PC versions: got %v, want %v", gotPC, wantPC)
+	}
+
+	mobRes, err := a.Handle(context.Background(), "create.options", json.RawMessage(`{"typeId":"terraria-mobile"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMob := []string{"1.4.6.2", "1.4.6", "1.4.4.9"}
+	gotMob := mobRes.(map[string]any)["versions"].([]string)
+	if !slices.Equal(gotMob, wantMob) {
+		t.Fatalf("unexpected Mobile versions: got %v, want %v", gotMob, wantMob)
+	}
+
+	// Second call should be served from cache without hitting wiki or probing mobile URLs again.
+	pcCached, err := a.Handle(context.Background(), "create.options", json.RawMessage(`{"typeId":"terraria-pc"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(pcCached.(map[string]any)["versions"].([]string), wantPC) {
+		t.Fatalf("unexpected cached PC versions: %v", pcCached)
+	}
+	if wikiCalls.Load() != 2 || mobileHeadCalls.Load() != 4 || archiveGetCalls.Load() != 0 {
+		t.Fatalf("unexpected request counts wiki=%d mobileHead=%d archiveGet=%d", wikiCalls.Load(), mobileHeadCalls.Load(), archiveGetCalls.Load())
+	}
+}
+
+func TestCreationOptionsFallbackWhenWikiFails(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/get/dedicated-servers-names":
+			_ = json.NewEncoder(w).Encode([]string{"terraria-server-1462.zip", "terraria-server-1461.zip"})
+		case "/wiki":
+			http.Error(w, "wiki unavailable", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer provider.Close()
+
+	a := &Adapter{
+		Client:         provider.Client(),
+		CatalogURL:     provider.URL + "/api/get/dedicated-servers-names",
+		WikiCatalogURL: provider.URL + "/wiki",
+		AllowTestHTTP:  true,
+		OS:             osLinux,
+		Arch:           archAMD64,
+	}
+	res, err := a.Handle(context.Background(), "create.options", json.RawMessage(`{"typeId":"terraria-pc"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := res.(map[string]any)["versions"].([]string)
+	if !slices.Equal(got, []string{"1.4.6.2"}) {
+		t.Fatalf("expected fallback to latest version, got %v", got)
 	}
 }
 

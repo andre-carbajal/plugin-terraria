@@ -3,6 +3,7 @@ package terraria
 
 import (
 	"archive/zip"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,13 +34,18 @@ const (
 	TypePC     = "terraria-pc"
 	TypeMobile = "terraria-mobile"
 
-	DefaultCatalogURL  = "https://terraria.org/api/get/dedicated-servers-names"
-	pcDownloadBase     = "https://terraria.org/api/download/pc-dedicated-server/"
-	mobileDownloadBase = "https://terraria.org/api/download/mobile-dedicated-server/"
+	DefaultCatalogURL     = "https://terraria.org/api/get/dedicated-servers-names"
+	DefaultWikiCatalogURL = "https://terraria.wiki.gg/api.php?action=parse&page=Server&prop=externallinks&format=json"
+	pcDownloadBase        = "https://terraria.org/api/download/pc-dedicated-server/"
+	mobileDownloadBase    = "https://terraria.org/api/download/mobile-dedicated-server/"
 
 	maxCatalogBytes          int64 = 64 << 10
+	maxWikiCatalogBytes      int64 = 512 << 10
 	maxArtifactBytes         int64 = 512 << 20
 	maxExpandedArtifactBytes int64 = 1 << 30
+	catalogCacheTTL                = 10 * time.Minute
+	wikiCatalogTimeout             = 10 * time.Second
+	mobileProbeWorkers             = 8
 
 	osLinux   = "linux"
 	osWindows = "windows"
@@ -90,10 +96,19 @@ var (
 type Adapter struct {
 	Client             *http.Client
 	CatalogURL         string
+	WikiCatalogURL     string
 	PCDownloadBase     string
 	MobileDownloadBase string
 	OS, Arch           string
 	AllowTestHTTP      bool
+
+	cacheMu      sync.Mutex
+	catalogCache map[string]cachedCatalog
+}
+
+type cachedCatalog struct {
+	fetchedAt time.Time
+	entries   []catalogEntry
 }
 
 func sharedHTTPClient() *http.Client {
@@ -117,6 +132,7 @@ func New() *Adapter {
 	return &Adapter{
 		Client:             sharedHTTPClient(),
 		CatalogURL:         DefaultCatalogURL,
+		WikiCatalogURL:     DefaultWikiCatalogURL,
 		PCDownloadBase:     pcDownloadBase,
 		MobileDownloadBase: mobileDownloadBase,
 		OS:                 runtime.GOOS,
@@ -498,11 +514,15 @@ func (a *Adapter) handleCreateOptions(ctx context.Context, p json.RawMessage) (a
 	if request.TypeID != TypePC && request.TypeID != TypeMobile {
 		return nil, errors.New("invalid creation type")
 	}
-	entry, err := a.catalogEntry(ctx, request.TypeID)
+	entries, err := a.catalogEntries(ctx, request.TypeID)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"versions": []string{entry.Version}}, nil
+	versions := make([]string, len(entries))
+	for i, entry := range entries {
+		versions[i] = entry.Version
+	}
+	return map[string]any{"versions": versions}, nil
 }
 
 func handleStatelessMethod(m string, p json.RawMessage) (any, bool, error) {
@@ -671,16 +691,72 @@ type catalogEntry struct {
 }
 
 func formatTerrariaVersion(rawDigits string) string {
-	if len(rawDigits) == 4 {
-		return fmt.Sprintf("%c.%c.%c.%c", rawDigits[0], rawDigits[1], rawDigits[2], rawDigits[3])
-	}
-	if len(rawDigits) == 3 {
-		return fmt.Sprintf("%c.%c.%c", rawDigits[0], rawDigits[1], rawDigits[2])
+	if len(rawDigits) >= 3 && len(rawDigits) <= 5 {
+		parts := make([]string, len(rawDigits))
+		for i := range len(rawDigits) {
+			parts[i] = rawDigits[i : i+1]
+		}
+		return strings.Join(parts, ".")
 	}
 	return rawDigits
 }
 
-func (a *Adapter) catalogEntry(ctx context.Context, typeID string) (catalogEntry, error) {
+func compareTerrariaVersionsDesc(a, b string) int {
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	n := max(len(pa), len(pb))
+	for i := range n {
+		var va, vb int
+		if i < len(pa) {
+			va, _ = strconv.Atoi(pa[i])
+		}
+		if i < len(pb) {
+			vb, _ = strconv.Atoi(pb[i])
+		}
+		if va != vb {
+			return cmp.Compare(vb, va)
+		}
+	}
+	return strings.Compare(b, a)
+}
+
+func (a *Adapter) downloadBaseForType(resolvedType string) string {
+	if resolvedType == TypeMobile {
+		if a.MobileDownloadBase != "" {
+			return a.MobileDownloadBase
+		}
+		return mobileDownloadBase
+	}
+	if a.PCDownloadBase != "" {
+		return a.PCDownloadBase
+	}
+	return pcDownloadBase
+}
+
+func (a *Adapter) buildCatalogEntry(resolvedType, filename string) (catalogEntry, bool) {
+	filename = strings.TrimSpace(filename)
+	match := archiveNamePattern.FindStringSubmatch(filename)
+	if match == nil {
+		return catalogEntry{}, false
+	}
+	baseURL, err := url.Parse(a.downloadBaseForType(resolvedType))
+	if err != nil {
+		return catalogEntry{}, false
+	}
+	if !strings.HasSuffix(baseURL.Path, "/") {
+		baseURL.Path += "/"
+	}
+	baseURL.Path += filename
+	rawVersion := match[1]
+	return catalogEntry{
+		Filename:   filename,
+		RawVersion: rawVersion,
+		Version:    formatTerrariaVersion(rawVersion),
+		URL:        baseURL.String(),
+	}, true
+}
+
+func (a *Adapter) latestCatalogEntry(ctx context.Context, typeID string) (catalogEntry, error) {
 	resolvedType, err := resolveServerType(typeID)
 	if err != nil {
 		return catalogEntry{}, err
@@ -698,43 +774,181 @@ func (a *Adapter) catalogEntry(ctx context.Context, typeID string) (catalogEntry
 		return catalogEntry{}, errors.New(errInvalidCatalog)
 	}
 	idx := 0
-	base := a.PCDownloadBase
-	if base == "" {
-		base = pcDownloadBase
-	}
 	if resolvedType == TypeMobile {
 		idx = 1
-		base = a.MobileDownloadBase
-		if base == "" {
-			base = mobileDownloadBase
-		}
 	}
 	if idx >= len(names) {
 		return catalogEntry{}, errors.New("Terraria server package unavailable in catalog")
 	}
-	filename := strings.TrimSpace(names[idx])
-	match := archiveNamePattern.FindStringSubmatch(filename)
-	if match == nil {
+	entry, ok := a.buildCatalogEntry(resolvedType, names[idx])
+	if !ok {
 		return catalogEntry{}, errors.New(errInvalidCatalog)
 	}
-	rawVersion := match[1]
-	formattedVersion := formatTerrariaVersion(rawVersion)
+	return entry, nil
+}
 
-	baseURL, err := url.Parse(base)
+func (a *Adapter) effectiveWikiCatalogURL() string {
+	if a.WikiCatalogURL != "" {
+		return a.WikiCatalogURL
+	}
+	if a.AllowTestHTTP || (a.CatalogURL != "" && a.CatalogURL != DefaultCatalogURL) {
+		return ""
+	}
+	return DefaultWikiCatalogURL
+}
+
+func (a *Adapter) wikiCandidateFilenames(ctx context.Context) ([]string, error) {
+	wikiURL := a.effectiveWikiCatalogURL()
+	if wikiURL == "" {
+		return nil, nil
+	}
+	data, err := a.get(ctx, wikiURL, maxWikiCatalogBytes, "terraria.wiki.gg")
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Parse struct {
+			ExternalLinks []string `json:"externallinks"`
+		} `json:"parse"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(payload.Parse.ExternalLinks))
+	filenames := make([]string, 0, len(payload.Parse.ExternalLinks))
+	for _, rawLink := range payload.Parse.ExternalLinks {
+		u, err := url.Parse(strings.TrimSpace(rawLink))
+		if err != nil {
+			continue
+		}
+		if path.Dir(u.Path) != "/api/download/pc-dedicated-server" {
+			continue
+		}
+		filename := path.Base(u.Path)
+		if !archiveNamePattern.MatchString(filename) {
+			continue
+		}
+		if _, dup := seen[filename]; dup {
+			continue
+		}
+		seen[filename] = struct{}{}
+		filenames = append(filenames, filename)
+	}
+	return filenames, nil
+}
+
+func (a *Adapter) filterAvailableMobileEntries(ctx context.Context, candidates []catalogEntry) []catalogEntry {
+	if len(candidates) == 0 {
+		return nil
+	}
+	available := make([]bool, len(candidates))
+	sem := make(chan struct{}, mobileProbeWorkers)
+	var wg sync.WaitGroup
+	for i, candidate := range candidates {
+		wg.Add(1)
+		go func(idx int, targetURL string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			available[idx] = a.headOK(ctx, targetURL, "terraria.org")
+		}(i, candidate.URL)
+	}
+	wg.Wait()
+	out := make([]catalogEntry, 0, len(candidates))
+	for i, ok := range available {
+		if ok {
+			out = append(out, candidates[i])
+		}
+	}
+	return out
+}
+
+func (a *Adapter) catalogEntries(ctx context.Context, typeID string) ([]catalogEntry, error) {
+	resolvedType, err := resolveServerType(typeID)
+	if err != nil {
+		return nil, err
+	}
+	a.cacheMu.Lock()
+	if cached, ok := a.catalogCache[resolvedType]; ok && time.Since(cached.fetchedAt) < catalogCacheTTL {
+		out := slices.Clone(cached.entries)
+		a.cacheMu.Unlock()
+		return out, nil
+	}
+	a.cacheMu.Unlock()
+
+	latest, err := a.latestCatalogEntry(ctx, resolvedType)
+	if err != nil {
+		return nil, err
+	}
+
+	byVersion := map[string]catalogEntry{latest.RawVersion: latest}
+	wikiCtx, cancel := context.WithTimeout(ctx, wikiCatalogTimeout)
+	defer cancel()
+	if filenames, wikiErr := a.wikiCandidateFilenames(wikiCtx); wikiErr == nil && len(filenames) > 0 {
+		var extra []catalogEntry
+		for _, filename := range filenames {
+			entry, ok := a.buildCatalogEntry(resolvedType, filename)
+			if !ok {
+				continue
+			}
+			if _, exists := byVersion[entry.RawVersion]; exists {
+				continue
+			}
+			extra = append(extra, entry)
+		}
+		if resolvedType == TypeMobile {
+			extra = a.filterAvailableMobileEntries(wikiCtx, extra)
+		}
+		for _, entry := range extra {
+			byVersion[entry.RawVersion] = entry
+		}
+	}
+
+	entries := make([]catalogEntry, 0, len(byVersion))
+	for _, entry := range byVersion {
+		entries = append(entries, entry)
+	}
+	slices.SortFunc(entries, func(x, y catalogEntry) int {
+		return compareTerrariaVersionsDesc(x.Version, y.Version)
+	})
+
+	if ctx.Err() == nil {
+		a.cacheMu.Lock()
+		if a.catalogCache == nil {
+			a.catalogCache = make(map[string]cachedCatalog)
+		}
+		a.catalogCache[resolvedType] = cachedCatalog{
+			fetchedAt: time.Now(),
+			entries:   slices.Clone(entries),
+		}
+		a.cacheMu.Unlock()
+	}
+	return entries, nil
+}
+
+func (a *Adapter) resolveInstallEntry(ctx context.Context, typeID, requestedVersion string) (catalogEntry, error) {
+	reqVersion := strings.TrimSpace(requestedVersion)
+	latest, err := a.latestCatalogEntry(ctx, typeID)
 	if err != nil {
 		return catalogEntry{}, err
 	}
-	if !strings.HasSuffix(baseURL.Path, "/") {
-		baseURL.Path += "/"
+	if reqVersion == "" || reqVersion == "latest" || reqVersion == latest.Version || reqVersion == latest.RawVersion {
+		return latest, nil
 	}
-	baseURL.Path += filename
-
-	return catalogEntry{
-		Filename:   filename,
-		RawVersion: rawVersion,
-		Version:    formattedVersion,
-		URL:        baseURL.String(),
-	}, nil
+	entries, err := a.catalogEntries(ctx, typeID)
+	if err != nil {
+		return catalogEntry{}, err
+	}
+	for _, entry := range entries {
+		if reqVersion == entry.Version || reqVersion == entry.RawVersion {
+			return entry, nil
+		}
+	}
+	return catalogEntry{}, fmt.Errorf("requested Terraria version %q is unavailable (latest: %s)", requestedVersion, latest.Version)
 }
 
 func (a *Adapter) allowedURL(u *url.URL, allowedHosts []string) bool {
@@ -758,7 +972,7 @@ func isLoopbackHTTP(raw string) bool {
 	return err == nil && u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost" || u.Hostname() == "::1")
 }
 
-func (a *Adapter) openStream(ctx context.Context, rawURL string, maxBytes int64, allowedHosts ...string) (*http.Response, error) {
+func (a *Adapter) doRequest(ctx context.Context, method, rawURL string, allowedHosts ...string) (*http.Response, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.User != nil {
 		return nil, errors.New("invalid provider URL")
@@ -766,7 +980,7 @@ func (a *Adapter) openStream(ctx context.Context, rawURL string, maxBytes int64,
 	if !a.allowedURL(parsed, allowedHosts) {
 		return nil, errors.New("unexpected provider URL")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -792,6 +1006,23 @@ func (a *Adapter) openStream(ctx context.Context, rawURL string, maxBytes int64,
 	if res.StatusCode != http.StatusOK {
 		_ = res.Body.Close()
 		return nil, fmt.Errorf("provider HTTP %d", res.StatusCode)
+	}
+	return res, nil
+}
+
+func (a *Adapter) headOK(ctx context.Context, rawURL string, allowedHosts ...string) bool {
+	res, err := a.doRequest(ctx, http.MethodHead, rawURL, allowedHosts...)
+	if err != nil {
+		return false
+	}
+	_ = res.Body.Close()
+	return true
+}
+
+func (a *Adapter) openStream(ctx context.Context, rawURL string, maxBytes int64, allowedHosts ...string) (*http.Response, error) {
+	res, err := a.doRequest(ctx, http.MethodGet, rawURL, allowedHosts...)
+	if err != nil {
+		return nil, err
 	}
 	if res.ContentLength > maxBytes {
 		_ = res.Body.Close()
@@ -861,13 +1092,9 @@ func (a *Adapter) install(ctx context.Context, c sdk.ServerContext, update bool,
 		sdk.ReportServerProgress(ctx, c, percent, message)
 	}
 	progress(5, "Loading Terraria version catalog")
-	entry, err := a.catalogEntry(ctx, c.TypeID)
+	entry, err := a.resolveInstallEntry(ctx, c.TypeID, c.Version)
 	if err != nil {
 		return "", err
-	}
-	reqVersion := strings.TrimSpace(c.Version)
-	if reqVersion != "" && reqVersion != "latest" && reqVersion != entry.Version && reqVersion != entry.RawVersion {
-		return "", fmt.Errorf("requested Terraria version %q is unavailable (available: %s)", c.Version, entry.Version)
 	}
 	if !(a.AllowTestHTTP && isLoopbackHTTP(entry.URL)) {
 		if err := validateOfficialArtifactURL(entry.URL, c.TypeID); err != nil {
