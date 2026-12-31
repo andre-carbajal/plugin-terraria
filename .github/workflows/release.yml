@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Semantic version without leading v (e.g. 1.0.0)"
+        required: false
+        default: "1.0.0"
+
+permissions:
+  contents: read
+
+env:
+  GONOPROXY: github.com/andre-carbajal/naviserver-plugin-sdk
+  GONOSUMDB: github.com/andre-carbajal/naviserver-plugin-sdk
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF#refs/tags/v}"
+          else
+            version="$INPUT_VERSION"
+            version="${version#v}"
+          fi
+          identifier='(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)'
+          pattern="^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-${identifier}(\.${identifier})*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
+          if [[ ! "$version" =~ $pattern ]]; then
+            printf 'Version must be a valid semantic version: %s\n' "$version" >&2
+            exit 2
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Run tests
+        run: go test -count=1 ./...
+
+      - name: Run vet
+        run: go vet ./...
+
+      - name: Build and package release archives
+        env:
+          PLUGIN_VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          id="terraria"
+          version="$PLUGIN_VERSION"
+          out="$PWD/dist"
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          mkdir -p "$out"
+
+          ldflags="-X github.com/andre-carbajal/plugin-terraria/internal/terraria.PluginVersion=$version"
+          go build -trimpath -ldflags "$ldflags" -o "$stage/$id-host" ./cmd/terraria
+          "$stage/$id-host" --manifest > "$stage/$id.json"
+          "$stage/$id-host" --write-ui "$stage/ui"
+          "$stage/$id-host" --write-assets "$stage/assets"
+
+          for target in linux/amd64 windows/amd64 darwin/amd64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            dir="$stage/$id-$os-$arch"
+            mkdir -p "$dir"
+            binary="$id"
+            if [[ "$os" == "windows" ]]; then
+              binary="$binary.exe"
+            fi
+
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "$dir/$binary" ./cmd/terraria
+
+            python3 - "$stage/$id.json" "$dir/manifest.json" "$version" "$binary" "$os" "$arch" <<'PYTHON'
+          import json, sys
+          src, dst, version, entry, osname, arch = sys.argv[1:]
+          with open(src, "r", encoding="utf-8") as f:
+              m = json.load(f)
+          m["version"] = version
+          m["entryPoint"] = entry
+          m["platforms"] = [p for p in m["platforms"] if p["os"] == osname and p["arch"] == arch]
+          if not m["platforms"]:
+              raise SystemExit(f"No declared platform for target {osname}/{arch}")
+          with open(dst, "w", encoding="utf-8") as f:
+              json.dump(m, f, indent=2)
+              f.write("\n")
+          PYTHON
+
+            cp -R "$stage/ui/." "$dir/"
+            cp -R "$stage/assets/assets" "$dir/assets"
+
+            archive="$out/${id}_${version}_${os}_${arch}.zip"
+            python3 - "$dir" "$archive" <<'PYTHON'
+          import hashlib, pathlib, sys, zipfile
+          root = pathlib.Path(sys.argv[1])
+          archive = pathlib.Path(sys.argv[2])
+          with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+              for file in sorted(root.rglob("*")):
+                  if file.is_file():
+                      z.write(file, file.relative_to(root).as_posix())
+          archive.with_name(archive.name + ".sha256").write_text(
+              hashlib.sha256(archive.read_bytes()).hexdigest() + "\n",
+              encoding="utf-8",
+          )
+          PYTHON
+            printf 'Built %s\n' "$archive"
+          done
+
+      - name: Upload release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: |
+            dist/*.zip
+            dist/*.zip.sha256
