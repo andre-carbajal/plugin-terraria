@@ -302,6 +302,89 @@ func TestInstallHistoricalVersionFromWikiCatalog(t *testing.T) {
 	}
 }
 
+func TestInstallWithCrimsonWorldEvilPregeneratesWorld(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture runs on POSIX")
+	}
+	entries := terrariaServerArchiveEntries("1462")
+	answersPath := filepath.Join(t.TempDir(), "answers.txt")
+	entries["1462/Linux/TerrariaServer.bin.x86_64"] = `#!/bin/sh
+set -eu
+cfg=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-config" ]; then
+    cfg="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+worldpath=$(sed -n 's/^worldpath=//p' "$cfg")
+printf 'Choose World: '
+IFS= read -r a1
+printf 'Choose size: '
+IFS= read -r a2
+printf 'Choose difficulty: '
+IFS= read -r a3
+printf 'Choose world evil: '
+IFS= read -r a4
+printf 'Enter world name: '
+IFS= read -r a5
+printf 'Enter Seed (Leave Blank For Random):'
+IFS= read -r a6
+printf 'Enter Seed Number to enable/disable it (Leave Blank To Continue): '
+IFS= read -r a7
+printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" > ` + answersPath + `
+printf '50.0%% - Generating\n100.0%% - Finalizing world\n'
+printf 'world-data' > "$worldpath/$a5.wld"
+printf 'Choose World: '
+exec sleep 5
+`
+	archive := archiveFixture(t, entries)
+	a, _ := fixture(t, archive, archive, "terraria-server-1462.zip", "terraria-server-1462.zip")
+	a.OS = osLinux
+
+	dir := filepath.Join(t.TempDir(), "srv")
+	res, err := call(t, a, "provision.install", sdk.ServerContext{
+		TypeID:    TypePC,
+		Directory: dir,
+		Version:   "1.4.6.2",
+		Configuration: map[string]any{
+			"worldname":  "EvilWorld",
+			"autocreate": 3,
+			"difficulty": 1,
+			"worldevil":  "crimson",
+			"seed":       "MySeed",
+		},
+	})
+	if err != nil {
+		t.Fatalf("install with crimson worldevil failed: %v", err)
+	}
+	prov := res.(sdk.ProvisionResult)
+	if prov.Configuration["worldevil"] != "crimson" {
+		t.Fatalf("expected worldevil=crimson, got %#v", prov.Configuration["worldevil"])
+	}
+	worldBytes, err := os.ReadFile(filepath.Join(dir, worldsDirName, "EvilWorld.wld"))
+	if err != nil || string(worldBytes) != "world-data" {
+		t.Fatalf("expected pregenerated EvilWorld.wld, got %q %v", worldBytes, err)
+	}
+	ansBytes, err := os.ReadFile(answersPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAnswers := "n\n3\n2\n3\nEvilWorld\nMySeed\n\n"
+	if string(ansBytes) != wantAnswers {
+		t.Fatalf("unexpected wizard answers: got %q, want %q", string(ansBytes), wantAnswers)
+	}
+	cfgBytes, err := os.ReadFile(filepath.Join(dir, serverConfigFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(cfgBytes), "worldevil=") {
+		t.Fatalf("serverconfig.txt must not contain worldevil=:\n%s", cfgBytes)
+	}
+}
+
 func TestImportAndRestorePreserveNetworkConfig(t *testing.T) {
 	a := &Adapter{OS: osLinux, Arch: archAMD64}
 	dir := t.TempDir()
@@ -429,6 +512,7 @@ func TestValidationRejectsInvalidSettings(t *testing.T) {
 		{name: "newline motd", cfg: map[string]any{"motd": "hello\nworld"}},
 		{name: "bad ip", cfg: map[string]any{"ip": "not-an-ip"}},
 		{name: "bad difficulty", cfg: map[string]any{"difficulty": 9}},
+		{name: "bad worldevil", cfg: map[string]any{"worldevil": "hallow"}},
 		{name: "unknown key", cfg: map[string]any{"unknown": "x"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

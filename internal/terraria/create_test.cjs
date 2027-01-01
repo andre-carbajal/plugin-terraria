@@ -51,7 +51,9 @@ elements.name.value = 'MyTerraria';
 elements.worldname.value = 'TerrariaWorld';
 elements.autocreate.value = '2';
 elements.difficulty.value = '0';
+elements.worldevil.value = 'random';
 elements.maxplayers.value = '8';
+elements.seed.value = '';
 elements.name.required = true;
 elements.version.required = true;
 elements.worldname.required = true;
@@ -128,7 +130,17 @@ async function event(id, name = 'input') {
   assert.equal(latestDraft().data.configuration.worldname, 'TerrariaWorld');
   assert.equal(latestDraft().data.configuration.autocreate, 2);
   assert.equal(latestDraft().data.configuration.difficulty, 0);
+  assert.equal(latestDraft().data.configuration.worldevil, 'random');
+  assert.equal(latestDraft().data.configuration.seed, '');
   assert.equal(Object.hasOwn(latestDraft().data.configuration, 'port'), false);
+
+  elements.worldevil.value = 'crimson';
+  await event('worldevil', 'change');
+  assert.equal(latestDraft().data.configuration.worldevil, 'crimson');
+
+  elements.seed.value = 'AwesomeSeed';
+  await event('seed', 'input');
+  assert.equal(latestDraft().data.configuration.seed, 'AwesomeSeed');
 
   elements.worldname.value = '../bad';
   await event('worldname', 'input');

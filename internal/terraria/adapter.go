@@ -3,6 +3,8 @@ package terraria
 
 import (
 	"archive/zip"
+	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -13,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -61,6 +64,7 @@ const (
 	keyWorldName   = "worldname"
 	keyAutoCreate  = "autocreate"
 	keyDifficulty  = "difficulty"
+	keyWorldEvil   = "worldevil"
 	keySeed        = "seed"
 	keyMaxPlayers  = "maxplayers"
 	keyPassword    = "password"
@@ -177,6 +181,14 @@ func sharedConfigurationSchema() sdk.Schema {
 				Enum:        []any{0, 1, 2, 3},
 				EnumLabels:  map[string]string{"0": "Classic", "1": "Expert", "2": "Master", "3": "Journey"},
 				Description: "World difficulty applied when auto-creating a new world.",
+			},
+			keyWorldEvil: {
+				Type:        "string",
+				Title:       "World Evil",
+				Default:     "random",
+				Enum:        []any{"random", "corrupt", "crimson"},
+				EnumLabels:  map[string]string{"random": "Random", "corrupt": "Corrupt", "crimson": "Crimson"},
+				Description: "World evil biome used when creating a new world (Corrupt and Crimson pre-generate the world during installation).",
 			},
 			keySeed: {
 				Type:        "string",
@@ -1333,6 +1345,12 @@ func (a *Adapter) publishInstall(ctx context.Context, c sdk.ServerContext, paren
 		if err := ensureBanList(stage); err != nil {
 			return err
 		}
+		worldEvil := sdk.ConfigString(conf, keyWorldEvil, "random")
+		if worldEvil == "corrupt" || worldEvil == "crimson" {
+			if err := a.pregenerateWorldWithEvil(ctx, stage, conf, progress); err != nil {
+				return err
+			}
+		}
 		if err := applyConfig(stage, conf, false); err != nil {
 			return err
 		}
@@ -1368,6 +1386,212 @@ func (a *Adapter) publishInstall(ctx context.Context, c sdk.ServerContext, paren
 	}
 	progress(95, "Applying version update")
 	progress(100, "Update complete")
+	return nil
+}
+
+const worldGenTimeout = 5 * time.Minute
+
+var worldGenProgressPattern = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)%\s*-`)
+
+func worldEvilChoice(worldEvil string) string {
+	switch worldEvil {
+	case "corrupt":
+		return "2"
+	case "crimson":
+		return "3"
+	default:
+		return "1"
+	}
+}
+
+func (a *Adapter) pregenerateWorldWithEvil(ctx context.Context, stage string, conf map[string]any, progress func(float64, string)) error {
+	progress(78, "Generating Terraria world")
+
+	worldsDir := filepath.Join(stage, worldsDirName)
+	worldName := sdk.ConfigString(conf, keyWorldName, "TerrariaWorld")
+	autoCreate := sdk.ConfigInt(conf, keyAutoCreate, 2)
+	difficulty := sdk.ConfigInt(conf, keyDifficulty, 0)
+	worldEvil := sdk.ConfigString(conf, keyWorldEvil, "random")
+	seed := strings.TrimSpace(sdk.ConfigString(conf, keySeed, ""))
+
+	genCfgPath := filepath.Join(stage, ".terraria-worldgen.cfg")
+	genCfgContent := fmt.Sprintf("worldpath=%s\nlanguage=en-US\n", worldsDir)
+	if err := writeAtomic(genCfgPath, []byte(genCfgContent), 0600); err != nil {
+		return err
+	}
+	defer os.Remove(genCfgPath)
+
+	genCtx, cancel := context.WithTimeout(ctx, worldGenTimeout)
+	defer cancel()
+
+	binPath := filepath.Join(stage, executableRelPath(a.OS))
+	cmd := exec.CommandContext(genCtx, binPath, "-config", genCfgPath)
+	cmd.Dir = stage
+	env := append([]string(nil), os.Environ()...)
+	env = append(env, "HOME="+stage)
+	if a.OS == osLinux {
+		env = append(env, "MONO_IOMAP=all")
+	}
+	cmd.Env = env
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to launch Terraria world generator: %w", err)
+	}
+
+	type wizardState struct {
+		sentNewWorld    bool
+		sentSize        bool
+		sentDifficulty  bool
+		sentEvil        bool
+		sentName        bool
+		sentSeed        bool
+		sentSpecialSeed bool
+	}
+	var state wizardState
+	var tail strings.Builder
+	var logTail strings.Builder
+	var lineBuf strings.Builder
+	lastPct := -1.0
+	completed := false
+
+	sendReply := func(reply string) error {
+		tail.Reset()
+		_, writeErr := io.WriteString(stdin, reply+"\n")
+		return writeErr
+	}
+
+	reader := bufio.NewReader(stdout)
+	for {
+		b, readErr := reader.ReadByte()
+		if readErr != nil {
+			if readErr != io.EOF {
+				_ = cmd.Wait()
+				return fmt.Errorf("failed reading Terraria world generator output: %w", readErr)
+			}
+			break
+		}
+		tail.WriteByte(b)
+		if tail.Len() > 1024 {
+			s := tail.String()
+			tail.Reset()
+			tail.WriteString(s[len(s)-512:])
+		}
+		logTail.WriteByte(b)
+		if logTail.Len() > 4096 {
+			s := logTail.String()
+			logTail.Reset()
+			logTail.WriteString(s[len(s)-2048:])
+		}
+
+		if b == '\n' || b == '\r' {
+			if lineBuf.Len() > 0 && state.sentName {
+				if m := worldGenProgressPattern.FindStringSubmatch(lineBuf.String()); m != nil {
+					if pct, err := strconv.ParseFloat(m[1], 64); err == nil && pct >= 0 && pct <= 100 && pct-lastPct >= 5 {
+						lastPct = pct
+						progress(78+pct*0.15, fmt.Sprintf("Generating Terraria world (%.0f%%)", pct))
+					}
+				}
+				lineBuf.Reset()
+			}
+		} else if lineBuf.Len() < 256 {
+			lineBuf.WriteByte(b)
+		}
+
+		trimmed := strings.TrimRight(strings.ToLower(tail.String()), " \t")
+		switch {
+		case strings.HasSuffix(trimmed, "choose world:"):
+			if !state.sentNewWorld {
+				state.sentNewWorld = true
+				if err := sendReply("n"); err != nil {
+					_ = stdin.Close()
+					_ = cmd.Wait()
+					return err
+				}
+			} else if state.sentName {
+				completed = true
+			}
+		case !state.sentSize && strings.HasSuffix(trimmed, "choose size:"):
+			state.sentSize = true
+			if err := sendReply(strconv.Itoa(autoCreate)); err != nil {
+				_ = stdin.Close()
+				_ = cmd.Wait()
+				return err
+			}
+		case !state.sentDifficulty && strings.HasSuffix(trimmed, "choose difficulty:"):
+			state.sentDifficulty = true
+			if err := sendReply(strconv.Itoa(difficulty + 1)); err != nil {
+				_ = stdin.Close()
+				_ = cmd.Wait()
+				return err
+			}
+		case !state.sentEvil && strings.HasSuffix(trimmed, "choose world evil:"):
+			state.sentEvil = true
+			if err := sendReply(worldEvilChoice(worldEvil)); err != nil {
+				_ = stdin.Close()
+				_ = cmd.Wait()
+				return err
+			}
+		case !state.sentName && strings.HasSuffix(trimmed, "enter world name:"):
+			state.sentName = true
+			if err := sendReply(worldName); err != nil {
+				_ = stdin.Close()
+				_ = cmd.Wait()
+				return err
+			}
+		case !state.sentSeed && strings.HasSuffix(trimmed, "enter seed (leave blank for random):"):
+			state.sentSeed = true
+			if err := sendReply(seed); err != nil {
+				_ = stdin.Close()
+				_ = cmd.Wait()
+				return err
+			}
+		case !state.sentSpecialSeed && strings.HasSuffix(trimmed, "enter seed number to enable/disable it (leave blank to continue):"):
+			state.sentSpecialSeed = true
+			if err := sendReply(""); err != nil {
+				_ = stdin.Close()
+				_ = cmd.Wait()
+				return err
+			}
+		}
+
+		if completed {
+			_ = stdin.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			break
+		}
+	}
+
+	waitErr := cmd.Wait()
+	worldFile := filepath.Join(worldsDir, worldName+".wld")
+	if info, statErr := os.Stat(worldFile); statErr != nil || info.IsDir() || info.Size() == 0 {
+		detail := strings.TrimSpace(logTail.String())
+		if errText := strings.TrimSpace(stderrBuf.String()); errText != "" {
+			detail = strings.TrimSpace(detail + "\n" + errText)
+		}
+		if len(detail) > 512 {
+			detail = detail[len(detail)-512:]
+		}
+		if genCtx.Err() != nil {
+			return fmt.Errorf("Terraria world generation timed out or canceled: %w", genCtx.Err())
+		}
+		if waitErr != nil && !completed {
+			return fmt.Errorf("Terraria world generation failed (%v): %s", waitErr, detail)
+		}
+		return fmt.Errorf("Terraria world generation did not produce %s.wld: %s", worldName, detail)
+	}
 	return nil
 }
 
