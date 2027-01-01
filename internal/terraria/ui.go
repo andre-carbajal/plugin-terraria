@@ -2,7 +2,6 @@ package terraria
 
 import (
 	"encoding/json"
-	"fmt"
 
 	sdk "github.com/andre-carbajal/naviserver-plugin-sdk"
 )
@@ -25,11 +24,10 @@ func defaultDraftConfigJSON() string {
 	return string(encoded)
 }
 
-func renderCreationHTML(title, subtitle string) []byte {
+func renderCreationHTML(title string) []byte {
 	return sdk.RenderCreateHTML(sdk.CreatePageSpec{
 		Title: title,
-		BodyHTML: fmt.Sprintf(`<form id="form">
-<p id="edition-note" style="margin:0;opacity:0.8;font-size:0.9em">%s</p>
+		BodyHTML: `<form id="form">
 <label>Server name<input id="name" required minlength="3" maxlength="100"></label>
 <label>Terraria version<select id="version" required disabled></select></label>
 <section>
@@ -47,7 +45,7 @@ func renderCreationHTML(title, subtitle string) []byte {
 </select></label>
 <label>Max players<input id="maxplayers" type="number" min="1" max="255" value="8"></label>
 </section>
-<div id="status" role="status">Waiting for NaviServer…</div></form>`, subtitle),
+<div id="status" role="status">Waiting for NaviServer…</div></form>`,
 		ScriptJS: `const el=id=>document.getElementById(id),B=window.NaviCreateBridge,defaultConfiguration=` + defaultDraftConfigJSON() + `;let generation=0,current=false,versions=[];
 function setStatus(text){B.setStatus(el('status'),text);}
 function sanitizeInt(raw,min,max,fallback){const n=Number(raw);if(!Number.isInteger(n)||n<min||n>max)return fallback;return n;}
@@ -70,6 +68,6 @@ el('form').addEventListener('submit',event=>event.preventDefault());el('form').a
 }
 
 var (
-	CreationHTMLPC     = renderCreationHTML("Terraria PC setup", "Official Re-Logic dedicated server for PC (Windows / macOS / Linux clients).")
-	CreationHTMLMobile = renderCreationHTML("Terraria Mobile setup", "Official Re-Logic dedicated server for Terraria Mobile (iOS / Android clients).")
+	CreationHTMLPC     = renderCreationHTML("Terraria PC setup")
+	CreationHTMLMobile = renderCreationHTML("Terraria Mobile setup")
 )
